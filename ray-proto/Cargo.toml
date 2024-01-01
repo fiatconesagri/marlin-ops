@@ -1,0 +1,43 @@
+[package]
+name = "ray-proto"
+version = "0.1.20"
+edition = "2024"
+rust-version = "1.91"
+authors = ["Dario <dario@rayfish.xyz>"]
+license = "MPL-2.0"
+description = "Shared IPC wire protocol for the rayfish daemon/CLI and frontends"
+repository = "https://github.com/rayfish/rayfish"
+
+# Shared wire protocol between the `ray` daemon/CLI and GUI frontends.
+# Holds the IPC message enum + msgpack codec and the small enums those
+# messages reference. Intentionally light on dependencies so frontends
+# (e.g. the Tauri UI) don't pull in the daemon's TUN/DNS/blob stack.
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+derive_more = { version = "2", features = ["is_variant", "display"] }
+futures = "0.3"
+iroh = { version = "1.3" }
+iroh-tickets = "1"
+postcard = { version = "1", features = ["use-std"] }
+rmp-serde = "1"
+serde = { version = "1", features = ["derive"] }
+strum = { version = "0.28", features = ["derive"] }
+tokio = { version = "1", features = ["net"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+
+[target.'cfg(unix)'.dependencies]
+# SCM_RIGHTS fd passing for `SendFileFd` (sendmsg/recvmsg with ancillary data).
+nix = { version = "0.30", features = ["socket", "uio"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["net", "rt", "macros"] }

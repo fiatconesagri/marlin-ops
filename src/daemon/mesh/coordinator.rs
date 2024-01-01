@@ -1,0 +1,992 @@
+//! The daemon-wide connection supervisor (dead-peer prune + reconnect) and the
+//! invite-gossip send helper. Under one mesh connection per identity, a dropped
+//! connection tears the peer down across every shared network at once, so
+//! teardown/reconnect is node-wide rather than per-network. The per-member rename
+//! reader and coordinator/member accept handlers now live in the per-connection
+//! demux (`ProtocolRouter::drive_mesh_connection` → `AcceptHandler::handle_frame`).
+
+use super::super::*;
+
+struct NetworkToNullify {
+    name: String,
+    state: SharedNetworkState,
+    dht_notify: Option<Arc<Notify>>,
+    independent: bool,
+}
+
+/// Drop `target`'s certificate from the roster: the whole entry when it joined
+/// with the certificate, only the binding when it was a member before pairing.
+/// Returns whether the roster changed.
+fn revoke_certificate_from_roster(
+    members: &mut MemberList,
+    target: EndpointId,
+    independent: bool,
+) -> bool {
+    if independent {
+        members.get_mut(&target).is_some_and(|member| {
+            let user = member.user_identity.take();
+            let cert = member.device_cert.take();
+            user.is_some() || cert.is_some()
+        })
+    } else {
+        members.remove(&target).is_some()
+    }
+}
+
+impl NetworkRegistry {
+    /// Single daemon-wide loop consuming every [`MeshConnection`]'s disconnect
+    /// report. For each dropped identity it removes the peer from the table, prunes
+    /// it from every network we coordinate on a deliberate leave, and otherwise
+    /// reconnects it across all its shared networks.
+    pub(crate) async fn run_connection_supervisor(
+        self: Arc<Self>,
+        mut disconnect_rx: mpsc::Receiver<forward::DisconnectEvent>,
+        token: CancellationToken,
+    ) {
+        loop {
+            let ev = tokio::select! {
+                _ = token.cancelled() => return,
+                ev = disconnect_rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => return,
+                },
+            };
+            Arc::clone(&self).handle_disconnect(ev).await;
+        }
+    }
+
+    async fn handle_disconnect(self: Arc<Self>, ev: forward::DisconnectEvent) {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if self.transport.is_suspended() {
+            // Android's idle suspension deliberately closes links. Keep the
+            // roster/route state intact so the next TUN packet can wake and
+            // lazy-dial without treating this as a real peer failure.
+            return;
+        }
+        // Compare and remove under one peer-table lock. A separate current-ID
+        // check and remove could delete a winner installed between the two.
+        let Some(nets) = self.peers.remove_connection(&ev.ipv6, ev.conn_stable_id) else {
+            tracing::debug!(peer = %ev.endpoint_id.fmt_short(), ip = %ev.ipv6, "ignoring stale disconnect; peer already reconnected");
+            return;
+        };
+
+        // One connection carried every network, so the drop removes the peer
+        // everywhere at once.
+        tracing::info!(peer = %ev.endpoint_id.fmt_short(), ip = %ev.ipv6, reason = ?ev.reason, "peer connection dropped");
+
+        if ev.reason.prunes_member() {
+            // Deliberate `ray leave` (graceful close with the leave code): prune
+            // the member from every network we coordinate. Nobody reconnects it.
+            for net in &nets {
+                self.prune_member_on_leave(net, &ev).await;
+            }
+            return;
+        }
+
+        if matches!(ev.reason, forward::CloseReason::Idle) {
+            // The peer let an idle connection go (on-demand teardown). Never
+            // reconnect on any node; the link comes back lazily on the next packet.
+            return;
+        }
+
+        if matches!(ev.reason, forward::CloseReason::Kicked) {
+            // A kick-coded close is transport teardown, not authority: we never
+            // evict the peer or leave a network on the close code. Membership is the
+            // signed roster's call, and the authoritative kick is the in-band,
+            // network-scoped `KickedFromNetwork` message, which drives a
+            // signed-record-confirmed leave. Here we only decide whether to
+            // reconnect: on a network we coordinate the kick is bogus (a member
+            // cannot evict the coordinator, e.g. a flapping link's mutual prune), so
+            // reconnect to heal; on one where we are a plain member we may have been
+            // kicked, so we don't reconnect (avoid churning the coordinator's pending
+            // queue) and let the in-band message plus reconverge settle it.
+            let reconnect_nets: Vec<SmolStr> = nets
+                .iter()
+                .filter(|net| {
+                    self.networks
+                        .get(net.as_str())
+                        .is_some_and(|h| h.role.is_coordinator())
+                })
+                .cloned()
+                .collect();
+            // A non-idle drop reconnects to heal even on on-demand nodes: we
+            // eager-connect the roster, and only an explicit idle close (handled
+            // above) is allowed to leave a peer disconnected. The idle timer will
+            // close the healed link again if it stays quiet.
+            if !reconnect_nets.is_empty() {
+                Arc::clone(&self).spawn_reconnect(ev.endpoint_id, reconnect_nets);
+            }
+            return;
+        }
+
+        // A registered successor was preserved by remove_connection above. If
+        // Replaced removed the current route, the promised successor has not
+        // arrived. Retry it like a transient failure; dial_peer_once reuses a
+        // successor that registers during backoff instead of opening a duplicate.
+        //
+        // Lost route: stamp `last_seen` on each network we coordinate so the
+        // ephemeral pruner ages the member from when it actually went offline
+        // (not its admit time), then reconnect across every shared network,
+        // skipping any we just pruned this peer from (one-shot via pruned_peers).
+        // Reconnect runs on every node, on-demand included: a transient drop is a
+        // real link failure, not an idle teardown (which is handled above and never
+        // reconnects), so we heal it and let the idle timer close it again if quiet.
+        let member_id = self.device_user_map.resolve(&ev.endpoint_id);
+        let now = crate::membership::now_secs();
+        for net in &nets {
+            if let Some(h) = self.networks.get(net.as_str())
+                && h.role.is_coordinator()
+                && let Some(m) = h.state.write().unwrap().members.get_mut(&member_id)
+            {
+                m.last_seen = Some(now);
+            }
+        }
+
+        self.spawn_reconnect(ev.endpoint_id, nets);
+    }
+
+    /// Confirm a coordinator's `ControlMsg::KickedFromNetwork` against `network`'s
+    /// signed record and leave the network (runtime teardown + local config removal,
+    /// so a re-invite is needed to return) only if the record no longer lists us.
+    /// Never leaves on the message alone: the network-key-signed blob is the sole
+    /// authority, so a stale or spurious kick cannot evict us. Reached from the
+    /// member frame handler; a coordinator's handler ignores the message, so a node
+    /// can never be made to leave a network it coordinates.
+    pub(crate) async fn confirm_kick_and_leave(&self, network: &str) {
+        let Some(net_pubkey) = self.networks.get(network).map(|h| h.network_key) else {
+            return; // no longer active locally; nothing to settle
+        };
+        let my_id = self.transport.endpoint.id();
+        // Resolve + fetch the current signed blob and leave only on a positive
+        // confirmation that it no longer lists us; on any failure (can't
+        // resolve/fetch) we stay, never leaving on uncertainty.
+        let removed = match resolve_signed(
+            &self.transport.endpoint,
+            &self.transport.pkarr_relay_url,
+            net_pubkey,
+        )
+        .await
+        {
+            // The timestamp is not consulted here: this only ever *confirms* a
+            // kick before leaving, and an older record listing us is a reason to
+            // stay, which is already the safe answer.
+            Some((signed, seeds, _ts)) => fetch_verified_blob(
+                &self.transport.endpoint,
+                &self.transport.blob_store,
+                &self.peers,
+                signed,
+                network,
+                &seeds,
+            )
+            .await
+            .is_some_and(|data| {
+                !data.members.iter().any(|m| m.identity == my_id)
+                    && !data.approved.iter().any(|a| a.identity == my_id)
+            }),
+            None => false,
+        };
+        if removed {
+            tracing::info!(network = %network, "coordinator kicked us and the signed record confirms removal; leaving network");
+            self.remove_kicked_network(network).await;
+        }
+    }
+
+    /// Coordinator-authoritative prune of a member that left `network`: drop it
+    /// from the roster + DNS, republish the signed blob, and broadcast a
+    /// `MemberSync` trigger. A no-op on a network we don't coordinate.
+    async fn prune_member_on_leave(self: &Arc<Self>, network: &str, ev: &forward::DisconnectEvent) {
+        let (state, net_pubkey, dht_notify) = {
+            let Some(h) = self.networks.get(network) else {
+                return;
+            };
+            if !h.role.is_coordinator() {
+                return;
+            }
+            (Arc::clone(&h.state), h.network_key, h.dht_notify.clone())
+        };
+        let member_id = self.device_user_map.resolve(&ev.endpoint_id);
+        let snapshot_commit = Arc::clone(&state.read().unwrap().snapshot_commit);
+        let commit_guard = snapshot_commit.lock().await;
+        state.write().unwrap().members.remove(&member_id);
+        commit_current_snapshot(&state, &self.transport.blob_store, &dht_notify).await;
+        drop(commit_guard);
+        dns::remove_hostname_by_ip(
+            &self.dns.hostname_table,
+            &self.dns.reverse_table,
+            network,
+            ev.ipv6,
+        )
+        .await;
+        broadcast_member_sync(self, net_pubkey, network, None).await;
+        tracing::info!(peer = %member_id.fmt_short(), network, "pruned member after leave");
+    }
+
+    /// Handle a member's deliberate in-band departure from one shared network
+    /// (`ControlMsg::LeaveNetwork`, `ray leave`). Drops it from this network's
+    /// routing, closing the shared connection only if this was the last network the
+    /// two peers had in common (so a multi-network link stays up on the rest). If we
+    /// coordinate the network, also prune it from the roster + `.ray` DNS, republish
+    /// the signed blob, and broadcast a `MemberSync` trigger; a plain member takes
+    /// no roster action and learns of the departure from the coordinator's republish
+    /// on its next reconverge. Mirrors [`prune_member_on_leave`], keyed by the
+    /// connection's remote id instead of a `DisconnectEvent`.
+    pub(crate) async fn handle_member_leave(self: &Arc<Self>, network: &str, peer_id: EndpointId) {
+        // Capture the leaver's mesh IP before removal (needed for the DNS prune);
+        // the by-id lookup is gone once this was its last shared network.
+        let leaver_ip = self.peers.ipv6_for_id(&peer_id);
+        if let Some(conn) = self.peers.remove_peer_from_network_by_id(&peer_id, network) {
+            conn.close(VarInt::from_u32(forward::LEAVE_CODE), b"leave");
+        }
+
+        let (state, net_pubkey, dht_notify) = {
+            let Some(h) = self.networks.get(network) else {
+                return;
+            };
+            if !h.role.is_coordinator() {
+                return;
+            }
+            (Arc::clone(&h.state), h.network_key, h.dht_notify.clone())
+        };
+        let member_id = self.device_user_map.resolve(&peer_id);
+        let snapshot_commit = Arc::clone(&state.read().unwrap().snapshot_commit);
+        let commit_guard = snapshot_commit.lock().await;
+        // Nothing to prune means nothing to announce. The tail of this function
+        // is a signature, a DHT publish, and a `MemberSync` to every roster
+        // member (each of which answers with a reconverge: a pkarr resolve plus a
+        // blob fetch). Running it for a peer that was never on the roster turned
+        // one unauthenticated frame into mesh-wide work, since a control frame
+        // reaches this handler on the strength of the network id alone and the
+        // network id is public.
+        if state.write().unwrap().members.remove(&member_id).is_none() {
+            tracing::debug!(peer = %member_id.fmt_short(), network, "leave from a peer the roster does not list; ignoring");
+            return;
+        }
+        commit_current_snapshot(&state, &self.transport.blob_store, &dht_notify).await;
+        drop(commit_guard);
+        if let Some(ip) = leaver_ip {
+            dns::remove_hostname_by_ip(
+                &self.dns.hostname_table,
+                &self.dns.reverse_table,
+                network,
+                ip,
+            )
+            .await;
+        }
+        broadcast_member_sync(self, net_pubkey, network, None).await;
+        tracing::info!(peer = %member_id.fmt_short(), network, "pruned member after in-band leave");
+    }
+
+    /// Nullify a paired secondary device (see [`Self::revoke_device_locked`])
+    /// once the rosters confirm it is one: for `ray unpair <device>`, and for the
+    /// legacy `ControlMsg::RequestUnpair` of a device too old to send
+    /// `PairMsg::UnpairRequest`. Returns the device's display name, or an error
+    /// string if `target` is not one of our paired devices, so a stranger's
+    /// request is rejected. `notify` saves, with the revocation, that the device
+    /// has yet to be told, naming its latest pairing (`pending_unpair_notices`).
+    pub(crate) async fn nullify_device(
+        self: &Arc<Self>,
+        target: EndpointId,
+        notify: bool,
+    ) -> Result<String, String> {
+        let own_user = self.transport.endpoint.id();
+        let mut display = target.fmt_short().to_string();
+        let mut is_paired = false;
+        for entry in self.networks.iter() {
+            let s = entry.value().state.read().unwrap();
+            if let Some(m) = s.members.get(&target)
+                && m.user_identity == Some(own_user)
+            {
+                is_paired = true;
+                if let Some(h) = &m.hostname {
+                    display = h.clone();
+                }
+            }
+        }
+        if !is_paired {
+            return Err(format!(
+                "'{}' is not one of your paired devices (see `ray pair list`)",
+                target.fmt_short()
+            ));
+        }
+        let _revoking = self.revocation_lock.lock().await;
+        self.revoke_device_locked(target, |cfg| {
+            if notify {
+                super::unpair::save_unpair_notice(cfg, target);
+            }
+        })
+        .await?;
+        Ok(display)
+    }
+
+    /// Revoke `target`'s device certificate. Its key is saved in
+    /// `revoked_devices` first, the durable nullifier seed that survives a
+    /// restart, in the same write as whatever `also` changes. Then, on every
+    /// network we coordinate, the key joins the signed blob's nullifier set, the
+    /// certificate-joined roster entries go, and the network is republished and
+    /// its links to the device severed. Only a network-key holder writes
+    /// nullifiers, so a network we don't coordinate is left alone.
+    ///
+    /// The caller has established that `target` is our paired device: from the
+    /// rosters, or from the certificate in a `PairMsg::UnpairRequest`, which can
+    /// arrive after the device has left them. Safe to repeat: a network that
+    /// already nullifies the device is not republished. The caller holds
+    /// [`Self::revocation_lock`], which keeps a re-authorization of the device
+    /// from running in the middle.
+    pub(crate) async fn revoke_device_locked(
+        self: &Arc<Self>,
+        target: EndpointId,
+        also: impl FnOnce(&mut config::AppConfig),
+    ) -> Result<(), String> {
+        // Snapshot each coordinated network's handles (cloning the Arc state) so
+        // the DashMap guards drop before any await.
+        let mut nets = Vec::new();
+        for entry in self.networks.iter() {
+            if entry.state.read().unwrap().network_secret_key.is_none() {
+                continue;
+            }
+            let name = entry.key().clone();
+            let state = Arc::clone(&entry.value().state);
+            let dht_notify = entry.value().dht_notify.clone();
+            drop(entry);
+            let independent = config::load_network(&name)
+                .map_err(|error| format!("could not read network '{name}': {error}"))?
+                .is_some_and(|net| net.independent_paired_devices.contains(&target));
+            nets.push(NetworkToNullify {
+                name,
+                state,
+                dht_notify,
+                independent,
+            });
+        }
+
+        // Persist the nullifier seed so it survives a restart and is unioned into
+        // every coordinated network's blob at seal time.
+        let hex = target.to_string();
+        if let Err(e) = config::update_settings(|cfg| {
+            if !cfg.revoked_devices.contains(&hex) {
+                cfg.revoked_devices.push(hex);
+            }
+            also(cfg);
+            Ok(())
+        }) {
+            return Err(format!("failed to persist nullifier: {e}"));
+        }
+        self.device_user_map.remove(&target);
+
+        // Nullify on every network we coordinate (add to the signed blob's
+        // nullifier set + drop it from the roster), republish, and sever links.
+        for net in nets {
+            let changed = {
+                let mut state = net.state.write().unwrap();
+                let nullified = state.nullifiers.insert(target);
+                let revoked =
+                    revoke_certificate_from_roster(&mut state.members, target, net.independent);
+                let unapproved = state.approved.remove(&target).is_some();
+                nullified || revoked || unapproved
+            };
+            if !changed {
+                continue;
+            }
+            if !net.independent {
+                dns::remove_hostname_by_ip(
+                    &self.dns.hostname_table,
+                    &self.dns.reverse_table,
+                    &net.name,
+                    derive_ipv6(&target),
+                )
+                .await;
+            }
+            update_snapshot_and_publish(&net.state, &self.transport.blob_store, &net.dht_notify)
+                .await;
+            let net_pubkey = net.state.read().unwrap().network_public_key;
+            broadcast_member_sync(self, net_pubkey, &net.name, None).await;
+            if net.independent {
+                continue;
+            }
+            for (pid, ip, _conn) in self.peers.peers_for_network_with_conn(&net.name) {
+                if pid == target {
+                    self.pruned_peers.insert((net.name.clone(), pid));
+                    if let Some(last_conn) = self.peers.remove_peer_from_network(&ip, &net.name) {
+                        last_conn.close(VarInt::from_u32(forward::KICK_CODE), b"unpaired");
+                    }
+                }
+            }
+        }
+
+        tracing::info!(device = %target.fmt_short(), "nullified device");
+        Ok(())
+    }
+
+    /// Dial a peer once (no backoff) over the mesh ALPN, send `MeshHello` on every
+    /// `target` network, register its route, and if the connection is newly stored
+    /// drive its control demux + announce handles. `targets` is one [`DialTarget`]
+    /// per shared network. Returns whether a live connection was established. Shared
+    /// by the reconnect loop and the on-demand lazy dialer.
+    pub(crate) async fn dial_peer_once(
+        self: &Arc<Self>,
+        peer_id: EndpointId,
+        targets: &[DialTarget],
+    ) -> bool {
+        match tokio::time::timeout(
+            MESH_DIAL_TIMEOUT,
+            self.dial_peer_once_inner(peer_id, targets),
+        )
+        .await
+        {
+            Ok(connected) => connected,
+            Err(_) => {
+                self.reachability.note_fail(peer_id);
+                tracing::debug!(
+                    peer = %peer_id.fmt_short(),
+                    timeout_secs = MESH_DIAL_TIMEOUT.as_secs(),
+                    "mesh dial timed out"
+                );
+                false
+            }
+        }
+    }
+
+    async fn dial_peer_once_inner(
+        self: &Arc<Self>,
+        peer_id: EndpointId,
+        targets: &[DialTarget],
+    ) -> bool {
+        // Derived rather than passed: every caller had it from the same identity,
+        // and a parameter that can only ever hold one value is a parameter that
+        // can be handed the wrong one.
+        let peer_ip = derive_ipv6(&peer_id);
+        let my_identity = self.transport.identity.local_identity();
+        let device_cert = self.current_device_cert();
+        // An accept or another network's dial may already have established the
+        // peer, or be dialing it now. Reuse that connection and send the
+        // remaining network hellos on it. The claim keeps a fresh connection
+        // findable by other dialers until it is registered below.
+        let (conn, _claim) = match self.connect_mesh_peer(peer_id).await {
+            Ok(DialedPeer { conn, claim }) => (conn, claim),
+            Err(e) => {
+                // Flag an incompatible-version peer (ALPN gate) so `ray status`
+                // shows it instead of plain offline; a different failure can't be
+                // attributed to the version, so clear any prior flag. Success clears
+                // it in `PeerTable::add`.
+                if transport::is_alpn_mismatch(&format!("{e:#}")) {
+                    self.peers.mark_incompatible(peer_id);
+                } else {
+                    self.peers.clear_incompatible(&peer_id);
+                }
+                tracing::debug!(peer = %peer_id.fmt_short(), error = %format!("{e:#}"), "dial attempt failed");
+                self.reachability.note_fail(peer_id);
+                return false;
+            }
+        };
+        // Establish each shared network over the one connection. Start a fresh
+        // connection's driver as soon as its first route is registered: a later
+        // hello may time out, but already-established networks must stay usable.
+        for t in targets {
+            let hello = ControlMsg::MeshHello {
+                identity: my_identity,
+                hostname: outgoing_hostname(&t.network),
+                device_cert: device_cert.clone(),
+            };
+            if send_mesh_hello(&conn, t.network_key, &hello).await.is_err() {
+                continue;
+            }
+            let conn_changed = self
+                .mesh_ctx()
+                .register_peer_conn(&conn, peer_id, &t.network);
+            if conn_changed
+                && self
+                    .peers
+                    .conn_for_ip(&peer_ip)
+                    .is_some_and(|selected| selected.stable_id() == conn.stable_id())
+            {
+                tracing::info!(peer = %peer_id.fmt_short(), ip = %peer_ip, "dialed peer");
+                let router = Arc::clone(self.protocol_router());
+                let dconn = conn.clone();
+                tokio::spawn(router.drive_mesh_connection(dconn, true));
+            }
+            announce_network_handles(&self.peers, &conn, peer_ip).await;
+        }
+        // Registration may have kept a different, globally preferred connection.
+        // Success means a live selected connection exists, not that this dial won.
+        let Some(selected) = self
+            .peers
+            .conn_for_ip(&peer_ip)
+            .filter(|c| c.close_reason().is_none())
+        else {
+            return false;
+        };
+        self.reachability.note_ok(peer_id);
+        announce_network_handles(&self.peers, &selected, peer_ip).await;
+        true
+    }
+
+    /// Reconnect a dropped peer with one dial that re-establishes every network we
+    /// still share with it. Backs off exponentially; on success re-registers the
+    /// peer per network and drives the new connection's control demux. Also used
+    /// by cold restore (coordinator offline at boot) to dial members from the
+    /// verified blob before any live connection exists.
+    pub(crate) fn spawn_reconnect(self: Arc<Self>, peer_id: EndpointId, nets: Vec<SmolStr>) {
+        // Networks to re-handshake: those we haven't pruned this peer from
+        // (kick/departure records a one-shot suppression here).
+        let mut candidate_nets: Vec<SmolStr> = Vec::new();
+        for net in &nets {
+            // Consume the one-shot prune suppression exactly once, here, so a later
+            // dial iteration can't re-include a net we deliberately dropped.
+            if self
+                .pruned_peers
+                .remove(&(net.to_string(), peer_id))
+                .is_some()
+            {
+                tracing::info!(peer = %peer_id.fmt_short(), network = %net, "peer removed from roster, not reconnecting");
+                continue;
+            }
+            candidate_nets.push(net.clone());
+        }
+        if candidate_nets.is_empty() {
+            return;
+        }
+
+        let this = Arc::clone(&self);
+        let token = self.shutdown_token.clone();
+        use tracing::Instrument as _;
+        let span = tracing::info_span!("reconnect", peer = %peer_id.fmt_short());
+        tokio::spawn(
+            async move {
+                let mut backoff = BACKOFF_INITIAL;
+                // Bounds how long we keep waiting for a network handle that never
+                // registers (e.g. the network was left mid-reconnect).
+                let mut empty_tries = 0u32;
+                loop {
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = token.cancelled() => return,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(BACKOFF_MAX);
+
+                    // Re-resolve the live network handles each iteration: on cold
+                    // restore the `NetworkHandle` is inserted just after the dial
+                    // was scheduled, so it may be absent on the first pass.
+                    let targets: Vec<DialTarget> = candidate_nets
+                        .iter()
+                        .filter_map(|net| {
+                            this.networks.get(net.as_str()).map(|h| DialTarget {
+                                network: net.to_string(),
+                                network_key: h.network_key,
+                            })
+                        })
+                        .collect();
+                    if targets.is_empty() {
+                        empty_tries += 1;
+                        if empty_tries > 6 {
+                            return;
+                        }
+                        continue;
+                    }
+
+                    if this.dial_peer_once(peer_id, &targets).await {
+                        return;
+                    }
+                    // Dial failed; back off and retry.
+                }
+            }
+            .instrument(span),
+        );
+    }
+}
+
+/// Send `msg` to each coordinator peer (per [`gossip_targets`]) that has a live
+/// connection on `network`. Best-effort: a target without a live connection is
+/// skipped (it will reconverge invite state from a future share/redeem or, for
+/// reusable keys, the signed blob). Never carries the raw secret, only its hash.
+pub(crate) async fn gossip_to_coordinators(
+    peers: &PeerTable,
+    network: &str,
+    net_pubkey: EndpointId,
+    members: &[Member],
+    me: EndpointId,
+    msg: &ControlMsg,
+) {
+    let targets = gossip_targets(members, me);
+    if targets.is_empty() {
+        return;
+    }
+    for (eid, _ip, conn) in peers.peers_for_network_with_conn(network) {
+        if !targets.contains(&eid) {
+            continue;
+        }
+        if let Ok((mut send, _)) = conn.open_bi().await {
+            let _ = control::send_msg(&mut send, Some(net_pubkey), msg).await;
+        }
+    }
+}
+
+/// Whether `peer` is a coordinator in our verified roster. Invite-gossip arms
+/// (`InviteShare`/`InviteUsed`) act only on messages from a coordinator peer, so
+/// a non-coordinator member can't inject or burn invite state.
+pub(crate) fn sender_is_coordinator(state: &SharedNetworkState, peer: EndpointId) -> bool {
+    state
+        .read()
+        .unwrap()
+        .members
+        .get(&peer)
+        .is_some_and(|m| m.is_coordinator)
+}
+
+/// Pure prune decision for one member under the ephemeral policy. Never prunes
+/// a coordinator, self, a currently-connected peer, or one with no `last_seen`.
+/// Otherwise prunes once the offline window exceeds the TTL. `saturating_sub`
+/// guards a clock that moved backwards.
+pub(crate) fn should_prune(
+    m: &Member,
+    connected: bool,
+    is_self: bool,
+    ttl_secs: u64,
+    now: u64,
+) -> bool {
+    if m.is_coordinator || is_self || connected {
+        return false;
+    }
+    match m.last_seen {
+        None => false,
+        Some(t) => now.saturating_sub(t) > ttl_secs,
+    }
+}
+/// Interval between stale-member sweeps. Well under the 1-hour TTL floor so a
+/// member that crosses the threshold is evicted within one interval.
+const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Remove one identity from the roster + approved list and drop its DNS
+/// entries. Does NOT publish or broadcast; the caller batches that via
+/// [`finalize_removal`] so several removals collapse into one publish. Shared by
+/// the manual kick handler and the ephemeral pruner.
+pub(crate) async fn remove_member_roster_only(
+    ctx: &MeshCtx,
+    network: &str,
+    state: &SharedNetworkState,
+    member_id: EndpointId,
+) {
+    {
+        let mut s = state.write().unwrap();
+        s.members.remove(&member_id);
+        s.approved.remove(&member_id);
+    }
+    dns::remove_hostname_by_ip(
+        &ctx.hostname_table,
+        &ctx.reverse_table,
+        network,
+        derive_ipv6(&member_id),
+    )
+    .await;
+}
+
+/// Republish the signed blob, broadcast a payload-free `MemberSync`, and send each
+/// removed member a network-scoped `ControlMsg::KickedFromNetwork` so it confirms
+/// against the signed record and leaves this network. Call once after one or more
+/// [`remove_member_roster_only`] edits. Other members drop removed peers when they
+/// reconverge from the freshly published record (`prune_departed_peers`).
+pub(crate) async fn finalize_removal(
+    ctx: &MeshCtx,
+    network: &str,
+    state: &SharedNetworkState,
+    dht_notify: &Option<Arc<tokio::sync::Notify>>,
+    removed_members: &[EndpointId],
+) {
+    let net_pubkey = state.read().unwrap().network_public_key;
+    let mut removed_connections = Vec::new();
+
+    // Revoke local authorization before any publication or broadcast I/O. The
+    // roster has already been edited, so new hellos are rejected; removing the
+    // route here also stops data on an existing connection immediately.
+    for (pid, ip, conn) in ctx.peers.peers_for_network_with_conn(network) {
+        let resolved = ctx.device_user_map.resolve(&pid);
+        if removed_members
+            .iter()
+            .any(|removed| *removed == pid || *removed == resolved)
+        {
+            let close_after_notice =
+                revoke_peer_network(&ctx.peers, &ctx.pruned_peers, network, pid, ip).is_some();
+            removed_connections.push((conn, close_after_notice));
+        }
+    }
+
+    update_snapshot_and_publish(state, &ctx.blob_store, dht_notify).await;
+    broadcast_member_sync(&ctx.registry, net_pubkey, network, None).await;
+    for (conn, close_after_notice) in removed_connections {
+        // Authoritative, network-scoped kick: tell the removed member in-band so
+        // it can confirm against the signed record and leave just this network (a
+        // connection close code cannot name a network). Best-effort; a missed
+        // message falls back to reconvergence.
+        if let Ok((mut send, _recv)) = conn.open_bi().await {
+            let _ = control::send_msg(&mut send, Some(net_pubkey), &ControlMsg::KickedFromNetwork)
+                .await;
+            let _ = send.finish();
+        }
+        // A connection shared by another network stays up for that network.
+        // Otherwise close the transport; the signed roster remains the removed
+        // member's reliable fallback if the best-effort notice loses this race.
+        if close_after_notice {
+            conn.close(
+                VarInt::from_u32(forward::KICK_CODE),
+                b"removed from network",
+            );
+        }
+    }
+}
+
+/// Coordinator-only: periodically evict members that have been offline longer
+/// than the network's `ephemeral_ttl_secs` (off by default). Ticks every
+/// [`PRUNE_INTERVAL`] plus once shortly after spawn, reading the TTL fresh from
+/// config each tick so `ray ephemeral` takes effect without a restart. Reuses
+/// the exact kick teardown, batched into one publish per sweep.
+pub(crate) fn spawn_stale_member_pruner(
+    ctx: MeshCtx,
+    network: String,
+    state: SharedNetworkState,
+    dht_notify: Option<Arc<tokio::sync::Notify>>,
+    token: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut first = true;
+        loop {
+            let delay = if first {
+                std::time::Duration::from_secs(60)
+            } else {
+                PRUNE_INTERVAL
+            };
+            first = false;
+            tokio::select! {
+                _ = token.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            let ttl = match config::load_network(&network) {
+                Ok(Some(c)) => c.ephemeral_ttl_secs,
+                _ => None,
+            };
+            let Some(ttl) = ttl else { continue };
+            let now = crate::membership::now_secs();
+            let me = ctx.identity.local_identity();
+            let connected: std::collections::HashSet<EndpointId> = ctx
+                .peers
+                .peers_for_network_with_conn(&network)
+                .into_iter()
+                .map(|(eid, _, _)| eid)
+                .collect();
+            // Identities alone: the address they are pruned at derives from each
+            // one, so carrying it alongside would be two names for the same fact.
+            let removed_members: Vec<EndpointId> = {
+                let s = state.read().unwrap();
+                s.members
+                    .all()
+                    .into_iter()
+                    .filter(|m| {
+                        should_prune(
+                            m,
+                            connected.contains(&m.identity),
+                            m.identity == me,
+                            ttl,
+                            now,
+                        )
+                    })
+                    .map(|m| m.identity)
+                    .collect()
+            };
+            if removed_members.is_empty() {
+                continue;
+            }
+            for id in &removed_members {
+                remove_member_roster_only(&ctx, &network, &state, *id).await;
+                tracing::info!(peer = %id.fmt_short(), network = %network, ttl_secs = ttl, "auto-kicked stale member (ephemeral TTL)");
+            }
+            finalize_removal(&ctx, &network, &state, &dht_notify, &removed_members).await;
+        }
+    })
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+
+    fn mk(seed: u8, is_coordinator: bool, last_seen: Option<u64>) -> Member {
+        let mut key_bytes = [0u8; 32];
+        key_bytes[0] = seed;
+        let id = SecretKey::from(key_bytes).public();
+        Member {
+            identity: id,
+            is_coordinator,
+            hostname: None,
+            user_identity: None,
+            device_cert: None,
+            last_seen,
+            exit_node: false,
+            exit_families: ExitFamilies::Unknown,
+        }
+    }
+
+    const TTL: u64 = 3600;
+    const NOW: u64 = 1_000_000;
+
+    #[test]
+    fn never_prunes_coordinator_self_or_connected() {
+        // coordinator, even if long offline
+        assert!(!should_prune(&mk(1, true, Some(0)), false, false, TTL, NOW));
+        // self
+        assert!(!should_prune(&mk(2, false, Some(0)), false, true, TTL, NOW));
+        // currently connected
+        assert!(!should_prune(&mk(3, false, Some(0)), true, false, TTL, NOW));
+    }
+
+    #[test]
+    fn never_prunes_when_last_seen_none() {
+        assert!(!should_prune(&mk(4, false, None), false, false, TTL, NOW));
+    }
+
+    #[test]
+    fn prunes_only_past_the_ttl_strictly() {
+        // exactly at TTL boundary -> not yet (strict `>`)
+        assert!(!should_prune(
+            &mk(5, false, Some(NOW - TTL)),
+            false,
+            false,
+            TTL,
+            NOW
+        ));
+        // one second past the TTL -> prune
+        assert!(should_prune(
+            &mk(6, false, Some(NOW - TTL - 1)),
+            false,
+            false,
+            TTL,
+            NOW
+        ));
+    }
+
+    #[test]
+    fn backwards_clock_does_not_prune() {
+        // last_seen in the "future" (clock went backwards) -> saturating_sub = 0
+        assert!(!should_prune(
+            &mk(7, false, Some(NOW + 100)),
+            false,
+            false,
+            TTL,
+            NOW
+        ));
+    }
+}
+
+#[cfg(test)]
+mod sender_authority_tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn eid(seed: u8) -> EndpointId {
+        let mut b = [0u8; 32];
+        b[0] = seed;
+        SecretKey::from(b).public()
+    }
+
+    fn member(id: EndpointId, is_coordinator: bool) -> Member {
+        Member {
+            identity: id,
+            is_coordinator,
+            hostname: None,
+            user_identity: None,
+            device_cert: None,
+            last_seen: None,
+            exit_node: false,
+            exit_families: ExitFamilies::Unknown,
+        }
+    }
+
+    fn state_with(members: Vec<Member>) -> SharedNetworkState {
+        let mut list = MemberList::new();
+        for m in members {
+            list.add(m);
+        }
+        Arc::new(RwLock::new(NetworkState {
+            members: list,
+            approved: ApprovedList::new(),
+            snapshot: None,
+            snapshot_commit: Arc::new(AsyncMutex::new(())),
+            destroyed: false,
+            converged_hash: None,
+            unconfirmed_durable_hash: None,
+            network_secret_key: None,
+            network_public_key: eid(200),
+            network_name: Some("test-net".to_string()),
+            group_name: Some("test-net".to_string()),
+            mode: GroupMode::Restricted,
+            suggested_firewall: SuggestedFirewall::default(),
+            reusable_keys: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
+            pending_suggestions: Vec::new(),
+            pending: HashMap::new(),
+            last_record_timestamp: None,
+        }))
+    }
+
+    #[test]
+    fn revocation_keeps_an_independent_member_without_its_certificate() {
+        let primary = SecretKey::generate();
+        let device = eid(7);
+        let mut member = member(device, false);
+        member.user_identity = Some(primary.public());
+        member.device_cert = Some(control::DeviceCert::create(&primary, &device, 0));
+        let mut members = MemberList::new();
+        members.add(member.clone());
+
+        revoke_certificate_from_roster(&mut members, device, true);
+        let kept = members.get(&device).unwrap();
+        assert_eq!(kept.identity, device);
+        assert_eq!(kept.user_identity, None);
+        assert_eq!(kept.device_cert, None);
+
+        let mut paired_only = MemberList::new();
+        paired_only.add(member);
+        revoke_certificate_from_roster(&mut paired_only, device, false);
+        assert!(paired_only.get(&device).is_none());
+    }
+
+    #[test]
+    fn coordinator_member_is_recognized() {
+        let coord = eid(1);
+        let state = state_with(vec![member(coord, true), member(eid(2), false)]);
+        assert!(sender_is_coordinator(&state, coord));
+    }
+
+    /// The authority gate: a plain member is not a coordinator, so its
+    /// coordinator-only control messages must not be honored.
+    #[test]
+    fn plain_member_is_not_a_coordinator() {
+        let plain = eid(2);
+        let state = state_with(vec![member(eid(1), true), member(plain, false)]);
+        assert!(!sender_is_coordinator(&state, plain));
+    }
+
+    /// A peer absent from the roster has no authority at all, even on a
+    /// network whose roster does contain coordinators.
+    #[test]
+    fn non_member_is_not_a_coordinator() {
+        let state = state_with(vec![member(eid(1), true)]);
+        assert!(!sender_is_coordinator(&state, eid(9)));
+    }
+
+    #[test]
+    fn empty_roster_grants_no_authority() {
+        let state = state_with(Vec::new());
+        assert!(!sender_is_coordinator(&state, eid(1)));
+    }
+
+    /// Several co-coordinators (`ray admin add`) each hold authority
+    /// independently.
+    #[test]
+    fn every_co_coordinator_holds_authority() {
+        let (a, b, plain) = (eid(1), eid(2), eid(3));
+        let state = state_with(vec![member(a, true), member(b, true), member(plain, false)]);
+        assert!(sender_is_coordinator(&state, a));
+        assert!(sender_is_coordinator(&state, b));
+        assert!(!sender_is_coordinator(&state, plain));
+    }
+}
